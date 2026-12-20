@@ -2,11 +2,23 @@ import type { TweetSnippet } from "@/types/token";
 import { LIMITS, TTL } from "@/config/constants";
 import { cached } from "@/lib/cache/redis";
 
-const KEY = process.env.TWITTERAPI_IO_KEY ?? "";
-
-// twitterapi.io exposes tweet search. Endpoint shape per their docs:
-//   GET https://api.twitterapi.io/twitter/tweet/advanced_search?query=...&queryType=Latest
-// We pass the API key via x-api-key header.
+function searchConfig() {
+  const origin = process.env.X_SEARCH_ORIGIN?.trim();
+  const key = process.env.X_SEARCH_KEY?.trim();
+  if (!origin && !key) {
+    const legacyKey = process.env.TWITTERAPI_IO_KEY;
+    return legacyKey ? { origin: "https://api.twitterapi.io", key: legacyKey } : null;
+  }
+  if (!origin || !key) return null;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== "https:" || url.username || url.password ||
+        url.pathname !== "/" || url.search || url.hash) return null;
+    return { origin: url.origin, key };
+  } catch {
+    return null;
+  }
+}
 
 type TwApiResponse = {
   tweets?: Array<{
@@ -44,24 +56,31 @@ export async function fetchRecentTweets(
   symbol: string,
   ca: string,
 ): Promise<TweetSnippet[]> {
-  return cached(`tweets:${ca}`, TTL.TWEETS_S, () =>
-    fetchRecentTweetsUncached(symbol, ca),
+  const config = searchConfig();
+  if (!config) return [];
+  // An empty result from the retired endpoint must not mask a provider change.
+  const cacheKey = config.origin === "https://api.twitterapi.io"
+    ? `tweets:${ca}`
+    : `tweets:${config.origin}:${ca}`;
+  return cached(cacheKey, TTL.TWEETS_S, () =>
+    fetchRecentTweetsUncached(symbol, ca, config),
   );
 }
 
 async function fetchRecentTweetsUncached(
   symbol: string,
   ca: string,
+  config: { origin: string; key: string },
 ): Promise<TweetSnippet[]> {
-  if (!KEY) return [];
 
   // Search for either the symbol with $ prefix or the contract address.
   const query = encodeURIComponent(`($${symbol} OR ${ca}) lang:en -is:retweet`);
-  const url = `https://api.twitterapi.io/twitter/tweet/advanced_search?query=${query}&queryType=Latest`;
+  const url = `${config.origin}/twitter/tweet/advanced_search?query=${query}&queryType=Latest`;
 
   try {
     const r = await fetch(url, {
-      headers: { "x-api-key": KEY, accept: "application/json" },
+      redirect: "error",
+      headers: { "x-api-key": config.key, accept: "application/json" },
       next: { revalidate: 60 },
     });
     if (!r.ok) return [];
